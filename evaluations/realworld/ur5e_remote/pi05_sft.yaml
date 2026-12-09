@@ -1,0 +1,32 @@
+# @package _global_
+
+inference_stage: stage1
+keyboard_terminal_only: false
+
+remote:
+  role: server  # server, control, or check
+  port: 8001    # loopback on both hosts, connected by SSH local forwarding
+  connect_timeout: 10
+  warmup_timeout: 600
+  response_timeout: 5
+
+# Each process launches only its own worker on a local Ray instance.
+cluster:
+  num_nodes: 1
+  component_placement:
+    rollout: 0  # GPU index on the server
+
+env:
+  eval:
+    ur_evaluation:
+      log_dir: null
+    override_cfg:
+      enable_camera_player: false
+      task_description: "Insert the block into the mold"  # Confirm against training data.
+
+rollout:
+  model:
+    model_path: /data1/dsj/rlt_pi05_ckpt/global_step_8000/actor
+    openpi_data:
+      repo_id: scylearning/dsj_ur5e_keyboard_20261112_v02
+      norm_stats_path: /data1/dsj/rlt_pi05_ckpt/norm_stats.json

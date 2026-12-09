@@ -33,16 +33,70 @@ Use the UR entry to stop cleanly after the configured episode count. Activate th
 .. code-block:: bash
 
    bash evaluations/realworld/run_ur5e_eval.sh
-   # Overlap action execution and model replanning:
-   bash evaluations/realworld/run_ur5e_eval.sh runner.rtc.enabled=true
+   # Run synchronously
+   bash evaluations/realworld/run_ur5e_eval.sh \
+       runner.async_inference.enabled=false rollout.model.openpi.rtc_enabled=false
 
-The launcher creates a timestamped directory under the repository’s real ``results/`` directory. Unless ``RAY_TMPDIR`` is already set, Ray stores its temporary files under ``/tmp/ray/``. This short path avoids the Unix-domain socket path-length limit. Training checkpoints remain under ``logs/``. Synchronous evaluation requests a new prediction after executing the current chunk. RTC uses RLinf's existing guidance sampler and replanning scheduler; the UR worker adds episode-budget completion. Both modes use 10 denoising steps, predict 20 actions and execute chunks of 3 actions. The supplied profile enables continuous PD tracking during active episodes. Set ``cluster.node_groups[0].hardware.configs[0].impedance.continuous_tracking=false`` for one PD calculation and force command per action, following the standalone VLA-Precision inference backend.
+The launcher creates a timestamped directory under ``results/``. Ray puts temporary files under ``/tmp/ray/`` by default to stay within the Unix-domain socket path limit. Synchronous evaluation requests a new prediction after executing the current chunk. The default RTC profile overlaps guidance and replanning with action execution. The Stage 1 profile uses 4 denoising steps, predicts 20 actions and returns up to 10 actions for execution. It enables continuous PD tracking during active episodes. Set ``cluster.node_groups.0.hardware.configs.0.impedance.continuous_tracking`` to ``false`` to send one PD force command per action.
 
 The UR evaluation and standalone VLA-Precision entry both create RTDE connections with only the robot IP, using the SDK's robot-dependent default communication frequency (500 Hz on UR5e). ``impedance.frequency: 100.0`` sets only the update rate when continuous tracking is enabled; it does not scale torque or set action cadence. Rotational gains apply directly: the supplied profiles use ``kp_rotation: 20.0`` and ``kd_rotation: 4.0``, equivalent to the former 2000/400 gains divided by 100. The standalone profile uses ``kp_rot`` and ``kd_rot`` for the same gains. When migrating a custom profile, divide both old rotational gains by its original configured frequency, then retain those gains when changing the update rate. Standalone omitted-gain defaults are 32/6.4, preserving the former 4000/800 defaults divided by 125. ``env.eval.override_cfg.step_frequency`` controls action cadence.
 
 Per-action UR control uses the same measured pose and velocity for target composition and impedance calculation.
 
 The distributed evaluation profile enables the camera preview through ``env.eval.override_cfg.enable_camera_player: true``. Set it to ``false`` to disable the window. Model images use RGB; the UR preview converts its own copies to BGR for OpenCV. Preview updates follow observation refreshes.
+
+Run Inference on a Server and Control a Local UR5e
+--------------------------------------------------
+
+Use ``evaluations/realworld/ur5e_remote/pi05_sft.yaml`` for Stage 1 evaluation. The GPU server loads the checkpoint and runs the native rollout worker. The local control computer runs the native env worker, captures observations and executes the returned action chunks. A WebSocket carried by SSH forwarding connects the two single-node Ray instances. The profile inherits RTC scheduling, sampling settings and UR controls from the native configuration.
+
+1. Use the same RLinf source on the server and the local Linux control computer. After syncing the source, confirm the local checkout has ``eval_ur5e.py``, ``eval_ur5e_remote.py``, ``ur5e_transport.py`` and ``ur5e_remote/pi05_sft.yaml`` under ``evaluations/realworld/``. Install and activate the environment from each checkout root. Install FlashAttention on the server if your setup requires it. If you already have the UR environment, add only the missing packages.
+
+   .. code-block:: bash
+
+      bash requirements/install.sh embodied --model openpi --env ur \
+          --venv .venv --no-flash-attn --install-rlinf
+      source .venv/bin/activate
+      uv pip install --python .venv/bin/python 'websockets>=15,<16' msgpack
+
+2. On the server, set ``rollout.model.model_path`` to the ``actor`` directory containing ``model_state_dict/full_weights.pt``. Check ``rollout.model.openpi_data.norm_stats_path``, ``repo_id`` and ``obs_indices`` against the training run. Store the checkpoint and normalization file on the server. Use ``nvidia-smi`` to find a GPU with enough free memory and select it through ``cluster.component_placement.rollout``. The example uses GPU 7. Wait for ``UR evaluation server ready`` before continuing.
+
+   .. code-block:: bash
+
+      test -r /data1/dsj/rlt_pi05_ckpt/global_step_30000/actor/model_state_dict/full_weights.pt &&
+      test -r /data1/dsj/rlt_pi05_ckpt/norm_stats.json &&
+      bash evaluations/realworld/run_ur5e_eval.sh \
+          +ur5e_remote=pi05_sft remote.role=server cluster.component_placement.rollout=7
+
+3. On the control computer, put the UR controller in Remote Control mode. Verify access to the UR IP, both RealSense cameras, the serial gripper and the physical keyboard. Use ``rs-enumerate-devices -s`` for camera serials and ``ls -l /dev/serial/by-id/ /dev/input/by-id/`` for devices and permissions. Override ``cluster.node_groups`` in the remote YAML or use CLI overrides for ``robot_ip``, ``gripper_connection`` and ``camera_serials`` under ``cluster.node_groups.0.hardware.configs.0``. When changing cameras, update the serial mapping in ``env.eval.override_cfg.camera_names``. Check ``task_description``, the reset pose, target pose and workspace bounds under the same section.
+
+4. In a separate terminal on the control computer, replace ``user@server`` with your usual GPU server SSH address and leave the tunnel running. If port 8001 is occupied, update both forwarded ports and pass the same ``remote.port`` to the server, probe and control commands.
+
+   .. code-block:: bash
+
+      ssh -N -o ExitOnForwardFailure=yes \
+          -L 127.0.0.1:8001:127.0.0.1:8001 user@server
+
+5. From the local checkout with its environment active, probe the connection and check that both sides agree on asynchronous inference, RTC and action chunks. This command exits before initializing Ray or the robot.
+
+   .. code-block:: bash
+
+      bash evaluations/realworld/run_ur5e_eval.sh \
+          +ur5e_remote=pi05_sft remote.role=check
+
+6. Verify the reset path and emergency stop, then start one episode on the control computer. Startup resets the arm. After warmup, press Enter on the control computer's physical keyboard to begin. Press Space twice to mark success or Enter twice to mark failure. Press Ctrl+C in the local terminal to end evaluation.
+
+   .. code-block:: bash
+
+      # If multiple keyboards are connected, select the event device first.
+      # export RLINF_KEYBOARD_DEVICE=/dev/input/by-id/your-keyboard-event-kbd
+      bash evaluations/realworld/run_ur5e_eval.sh \
+          +ur5e_remote=pi05_sft remote.role=control \
+          env.eval.ur_evaluation.num_episodes=1
+
+Run the control command again for each new evaluation. The server keeps the model on the GPU by default and accepts a new session after the previous one finishes, disconnects, or reports an error. If a disconnected session still has an inference in progress, the server can accept the next session when that inference returns. Recreate the SSH tunnel if it has closed. Press Ctrl+C in the server terminal when you want to stop the service and release the GPU.
+
+Each host writes to ``results/rlinf-ur/runs/`` in its checkout. The control computer saves episode results, executed actions and video for each run. The server appends inference records from successive sessions to the same run directory until it restarts. For synchronous evaluation, append ``runner.async_inference.enabled=false rollout.model.openpi.rtc_enabled=false`` to the server, probe and control commands. A response timeout ends evaluation and closes the local environment. Set ``remote.warmup_timeout`` for initial compilation and ``remote.response_timeout`` for subsequent inference, both in seconds.
 
 Inspect Startup and Loop Timing
 -------------------------------

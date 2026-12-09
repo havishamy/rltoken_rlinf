@@ -72,7 +72,9 @@ Check the hardware, `rollout.model.model_path` and normalization path in the [in
 bash evaluations/realworld/run_ur5e_eval.sh
 ```
 
-Results directory: `results/<timestamp>-ur5e-eval/`. Append `runner.rtc.enabled=true` to enable RTC. Keyboard controls use the local physical keyboard.
+Runs go under `results/rlinf-ur/runs/`. The Stage 1 profile enables RTC by default. For synchronous inference, set `runner.async_inference.enabled=false rollout.model.openpi.rtc_enabled=false`. Keyboard controls use the physical keyboard on the control computer.
+
+For GPU-server inference and local UR5e execution, add `+ur5e_remote=pi05_sft` to load the [remote profile](../../evaluations/realworld/ur5e_remote/pi05_sft.yaml). Follow the [two-host UR5e instructions](../../docs/source-en/rst_source/evaluations/guides/ur5e.rst) to set up the SSH tunnel, probe the connection and start an episode.
 
 ### 4.2 VLA-Precision Inference
 

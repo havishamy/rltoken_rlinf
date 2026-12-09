@@ -75,7 +75,24 @@ def prepare_inference_config(cfg):
 def main(cfg) -> None:
     """Launch a single UR environment and its sync or async model worker."""
     mp.set_start_method("spawn", force=True)
+    remote = cfg.get("remote")
+    if remote is not None:
+        if remote.role not in ("server", "control", "check"):
+            raise ValueError("remote.role must be server, control, or check.")
+        if cfg.inference_stage != "stage1" or cfg.cluster.num_nodes != 1:
+            raise ValueError(
+                "Remote UR evaluation requires Stage 1 and one node per host."
+            )
+        if remote.role == "server":
+            # Keep one env slot for eval batch sizing without probing robot devices.
+            cfg.cluster.node_groups = []
+            cfg.cluster.component_placement.env.node_group = "node"
     cfg = prepare_inference_config(cfg)
+    if remote is not None and remote.role == "check":
+        from evaluations.realworld.eval_ur5e_remote import check_remote_evaluation
+
+        check_remote_evaluation(cfg)
+        return
     cfg = validate_cfg(cfg)
     configure_terminal_keyboard(cfg.get("keyboard_terminal_only", False))
     if cfg.rollout.pipeline_stage_num != 1 or cfg.env.eval.total_num_envs != 1:
@@ -86,6 +103,11 @@ def main(cfg) -> None:
         raise ValueError(
             "UR evaluation requires its episode controller and rollout_epoch=1."
         )
+    if remote is not None:
+        from evaluations.realworld.eval_ur5e_remote import run_remote_evaluation
+
+        run_remote_evaluation(cfg)
+        return
     cluster = Cluster(cluster_cfg=cfg.cluster)
     placement = HybridComponentPlacement(cfg, cluster)
     async_enabled = cfg.runner.async_inference.enabled

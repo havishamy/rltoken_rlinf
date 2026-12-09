@@ -25,7 +25,7 @@ hydra:
   searchpath:
     - file://${oc.env:EMBODIED_PATH}/config/
 cluster:
-  num_nodes: 1
+  num_nodes: 2
   component_placement:
     rollout: 0
     env:

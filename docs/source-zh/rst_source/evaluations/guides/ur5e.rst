@@ -33,16 +33,70 @@ UR5e 真机评估
 .. code-block:: bash
 
    bash evaluations/realworld/run_ur5e_eval.sh
-   # 重叠执行动作和模型重新规划：
-   bash evaluations/realworld/run_ur5e_eval.sh runner.rtc.enabled=true
+   # 同步执行动作和推理
+   bash evaluations/realworld/run_ur5e_eval.sh \
+       runner.async_inference.enabled=false rollout.model.openpi.rtc_enabled=false
 
-启动脚本在仓库内真实的 ``results/`` 目录下创建带时间戳的目录。若未设置 ``RAY_TMPDIR``，Ray 临时文件存放在 ``/tmp/ray/`` 下，使用短路径以避免 Unix domain socket 路径长度超限。训练 checkpoint 继续保存在 ``logs/`` 下。同步模式执行完当前动作块后才请求下一次预测；RTC 沿用 RLinf 的引导采样和重新规划调度，UR worker 额外处理评估回合数结束。两种模式均使用 10 步去噪、预测 20 个动作、每块执行 3 个动作。默认配置在回合运行期间启用持续 PD 跟踪。设置 ``cluster.node_groups[0].hardware.configs[0].impedance.continuous_tracking=false`` 后，每个动作计算并发送一次 PD 力，沿用独立 VLA-Precision 推理后端的更新方式。
+启动脚本在仓库的 ``results/`` 目录下创建带时间戳的目录。Ray 临时文件默认放在 ``/tmp/ray/``，以避免 Unix domain socket 路径长度超限。同步模式执行完当前动作块后请求下一次预测。默认开启 RTC，引导采样和重新规划可以与动作执行重叠。当前 Stage 1 配置使用 4 步去噪、预测 20 个动作，并返回最多 10 步供环境执行。默认配置在回合期间启用持续 PD 跟踪。将 ``cluster.node_groups.0.hardware.configs.0.impedance.continuous_tracking`` 设为 ``false`` 可改为每个动作发送一次 PD 力。
 
 UR 评估和独立 VLA-Precision 入口均只传入机器人 IP 来创建 RTDE 连接，使用 SDK 根据机器人确定的默认通信频率（UR5e 为 500 Hz）。``impedance.frequency: 100.0`` 仅设置启用持续跟踪时的更新频率，不再缩放力矩，也不控制动作节奏。旋转增益直接作用于力矩，随附配置使用 ``kp_rotation: 20.0``、``kd_rotation: 4.0``，等效于原来的 2000/400 除以 100；独立入口对应名称为 ``kp_rot``、``kd_rot``。迁移自定义旧配置时，先将两个旋转增益分别除以原配置频率，之后调整更新频率时保持增益不变；独立入口省略增益参数时使用 32/6.4，保持原 4000/800 除以 125 的默认输出。动作节奏由 ``env.eval.override_cfg.step_frequency`` 控制。
 
 UR 逐动作控制使用同一次读取的位姿和速度计算目标及阻抗力。
 
 分布式评估配置通过 ``env.eval.override_cfg.enable_camera_player: true`` 默认开启相机预览，设为 ``false`` 可关闭窗口。模型图像使用 RGB；UR 预览将自己的图像副本转换成 BGR 后交给 OpenCV。预览随观测刷新而更新。
+
+用 GPU 服务器推理和本地 UR5e 执行
+-----------------------------------------
+
+使用独立配置 ``evaluations/realworld/ur5e_remote/pi05_sft.yaml`` 评估 Stage 1。服务器加载 checkpoint 并运行原生 rollout worker。本地控制机运行原生 env worker，采集相机和状态，执行服务器返回的动作块。两台机器通过 SSH 转发的 WebSocket 连接，各自运行单节点 Ray。默认沿用原生配置的 RTC 调度、采样参数和 UR 控制参数。
+
+1. 在服务器和本地 Linux 控制机使用同一份 RLinf 代码。通过 Git 同步代码后，确认本地有 ``eval_ur5e.py``、``eval_ur5e_remote.py``、``ur5e_transport.py`` 和 ``ur5e_remote/pi05_sft.yaml``，这四个路径都在 ``evaluations/realworld/`` 下。在各自的仓库根目录安装并激活环境。服务器可按需要安装 FlashAttention。本地使用已有环境时，只需补齐缺少的依赖。
+
+   .. code-block:: bash
+
+      bash requirements/install.sh embodied --model openpi --env ur \
+          --venv .venv --no-flash-attn --install-rlinf
+      source .venv/bin/activate
+      uv pip install --python .venv/bin/python 'websockets>=15,<16' msgpack
+
+2. 在服务器确认新配置的 ``rollout.model.model_path`` 指向包含 ``model_state_dict/full_weights.pt`` 的 ``actor`` 目录，并核对 ``rollout.model.openpi_data.norm_stats_path`` 和训练使用的 ``repo_id``、``obs_indices``。权重和归一化文件只需放在服务器。用 ``nvidia-smi`` 选择有足够显存的 GPU，修改 ``cluster.component_placement.rollout``。示例选择 GPU 7，按实际情况替换。启动后等终端显示 ``UR evaluation server ready``。
+
+   .. code-block:: bash
+
+      test -r /data1/dsj/rlt_pi05_ckpt/global_step_30000/actor/model_state_dict/full_weights.pt &&
+      test -r /data1/dsj/rlt_pi05_ckpt/norm_stats.json &&
+      bash evaluations/realworld/run_ur5e_eval.sh \
+          +ur5e_remote=pi05_sft remote.role=server cluster.component_placement.rollout=7
+
+3. 在本地确认机械臂处于 Remote Control 模式，控制机能访问 UR IP，能读取两台 RealSense、夹爪串口和实体键盘设备。用 ``rs-enumerate-devices -s`` 核对相机序列号，用 ``ls -l /dev/serial/by-id/ /dev/input/by-id/`` 查看设备和权限。在新配置中按需添加 ``cluster.node_groups`` 覆盖，或用命令行覆盖 ``cluster.node_groups.0.hardware.configs.0`` 下的 ``robot_ip``、``gripper_connection`` 和 ``camera_serials``。更换相机时一并更新 ``env.eval.override_cfg.camera_names`` 的序列号映射。核对同一节下的 ``task_description``、复位点、目标位姿和工作空间范围。
+
+4. 在本地另开终端建立 SSH 转发，把 ``user@server`` 换成平时登录 GPU 服务器的地址。保持该终端运行。如果 8001 已被占用，同时修改转发的两个端口，并在服务器、探测和控制命令上使用同一个 ``remote.port``。
+
+   .. code-block:: bash
+
+      ssh -N -o ExitOnForwardFailure=yes \
+          -L 127.0.0.1:8001:127.0.0.1:8001 user@server
+
+5. 在本地仓库的已激活环境中，先探测连接并比对异步、RTC 和动作块设置。此命令会在初始化 Ray 和机器人之前退出。
+
+   .. code-block:: bash
+
+      bash evaluations/realworld/run_ur5e_eval.sh \
+          +ur5e_remote=pi05_sft remote.role=check
+
+6. 确认复位路径和急停可用后，从本地启动一轮真机评估。程序启动时会复位。等预热完成，在控制机的实体键盘上按回车开始。双击空格记录成功，双击回车记录失败，或在本地运行终端按 Ctrl+C 结束。
+
+   .. code-block:: bash
+
+      # 有多个实体键盘时，先指定相应的 event 设备。
+      # export RLINF_KEYBOARD_DEVICE=/dev/input/by-id/your-keyboard-event-kbd
+      bash evaluations/realworld/run_ur5e_eval.sh \
+          +ur5e_remote=pi05_sft remote.role=control \
+          env.eval.ur_evaluation.num_episodes=1
+
+每次开始新一轮评估时，重新运行本地控制命令即可。服务器默认将模型留在 GPU 上，上一轮结束、断线或报错后会等待新的控制会话。如果断线时服务器仍在推理，等当前推理返回后即可重新连接。SSH 隧道关闭时，重新建立转发。要停止服务并释放 GPU，在服务器终端按 Ctrl+C。
+
+两端的运行目录位于各自仓库下的 ``results/rlinf-ur/runs/``。本地为每次运行保存回合结果、动作执行和录像。服务器把多次会话的推理记录追加到同一个运行目录，重启服务后才切换目录。若需同步评估，给服务器、探测和控制命令都加上 ``runner.async_inference.enabled=false rollout.model.openpi.rtc_enabled=false``。本地超时会结束当前评估并关闭环境，首次编译和常规推理的等待分别由 ``remote.warmup_timeout`` 和 ``remote.response_timeout`` 控制，单位为秒。
 
 查看启动耗时和循环频率
 ----------------------
